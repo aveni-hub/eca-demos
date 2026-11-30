@@ -83,7 +83,9 @@ require_python_module() {
 
 assert_port_available() {
   local port="$1"
-  if ! "$PYTHON_BIN" -c 'import socket, sys; sock = socket.socket(); sock.bind(("127.0.0.1", int(sys.argv[1]))); sock.close()' "$port" 2>/dev/null; then
+  # SO_REUSEADDR matches how the server binds: connections left in TIME_WAIT by a
+  # stopped server no longer count as "in use", but a live listener still does.
+  if ! "$PYTHON_BIN" -c 'import socket, sys; sock = socket.socket(); sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); sock.bind(("127.0.0.1", int(sys.argv[1]))); sock.close()' "$port" 2>/dev/null; then
     echo "port $port is already in use; stop the existing ECA server before starting this demo." >&2
     echo "inspect it with: lsof -nP -iTCP:$port -sTCP:LISTEN" >&2
     exit 1

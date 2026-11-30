@@ -112,6 +112,8 @@ Each phase sets the three source twins to states the cortex already binds to one
 
 The cortex reasons once per new PAG state and then waits for the next one, so it is quiet between phases.
 
+The seed gives each sequence program a few cue states bound only to it, so `sequence_abc` runs as a goal, a sub-goal and three operator stages. `sequence_patterns` is expected to fail: its stages are pattern abstractions with no operator to execute, so the sub-goal and its parent are marked failed. A failed run ends the reasoning chain, and the driver restarts it with one trigger in the next phase.
+
 If you want the older simpler one-hot motion instead:
 
 ```bash

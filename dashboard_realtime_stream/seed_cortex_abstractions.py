@@ -64,16 +64,36 @@ def load_core_module_id() -> str:
     return config.get("cortex", config)["module_id"]
 
 
-def cluster_state(cluster_index: int, point_index: int, point_count: int) -> list[float]:
-    center = CLUSTER_CENTERS[cluster_index]
+# Every cluster point is bound to its cluster's operator, so states shared with a
+# sequence program are always ambiguous. These cue states are bound to one
+# sequence program only, which gives each sequence program a situation of its own.
+SEQUENCE_CUE_CENTERS = {
+    "sequence_abc": [0.70, 0.10, 0.70, 0.10, 0.90, 0.10, 0.70, 0.10, 0.70],
+    "sequence_patterns": [0.10, 0.80, 0.10, 0.80, 0.20, 0.80, 0.10, 0.80, 0.10],
+}
+CUE_POINTS = 4
+
+
+def point_state(
+    center: list[float], skew_index: int, point_index: int, point_count: int
+) -> list[float]:
     angle = (2.0 * math.pi * point_index) / point_count
     state = []
     for dimension, value in enumerate(center):
         radial = 0.105 * math.sin(angle * (1 + dimension % 3) + dimension * 0.61)
         depth = 0.055 * math.cos(angle * (2 + dimension % 2) - dimension * 0.37)
-        cluster_skew = 0.025 * math.sin((cluster_index + 1) * (point_index + dimension + 1))
-        state.append(round(min(1.0, max(0.0, value + radial + depth + cluster_skew)), 4))
+        skew = 0.025 * math.sin((skew_index + 1) * (point_index + dimension + 1))
+        state.append(round(min(1.0, max(0.0, value + radial + depth + skew)), 4))
     return state
+
+
+def cluster_state(cluster_index: int, point_index: int, point_count: int) -> list[float]:
+    return point_state(CLUSTER_CENTERS[cluster_index], cluster_index, point_index, point_count)
+
+
+def cue_state(label: str, point_index: int) -> list[float]:
+    skew_index = len(CLUSTER_CENTERS) + list(SEQUENCE_CUE_CENTERS).index(label)
+    return point_state(SEQUENCE_CUE_CENTERS[label], skew_index, point_index, CUE_POINTS)
 
 
 def abstraction_key(value: dict) -> tuple:
@@ -242,37 +262,56 @@ def seed_cortex_abstractions(
         for item in current_ess
     }
 
+    def ensure_ess(state: list[float], valence: float, score: int, context: str) -> dict:
+        state_key = tuple(state)
+        ess = ess_by_state.get(state_key)
+        if ess is None:
+            ess = api_request(
+                api_url,
+                "POST",
+                "/ess",
+                token=token,
+                payload={
+                    "module_id": core_module_id,
+                    "state": state,
+                    "index": list(range(9)),
+                    "valence": valence,
+                    "score": score,
+                    "embedding_input": None,
+                    "aggregate_id": [],
+                    "aggregate_module_id": [],
+                    "context": context,
+                },
+            )
+            ess_by_state[state_key] = ess
+        return ess
+
     ess_clusters: list[list[dict]] = []
     for cluster_index in range(len(CLUSTER_CENTERS)):
         cluster = []
         for point_index in range(points_per_cluster):
-            state = cluster_state(cluster_index, point_index, points_per_cluster)
-            state_key = tuple(state)
-            ess = ess_by_state.get(state_key)
-            if ess is None:
-                ess = api_request(
-                    api_url,
-                    "POST",
-                    "/ess",
-                    token=token,
-                    payload={
-                        "module_id": core_module_id,
-                        "state": state,
-                        "index": list(range(9)),
-                        "valence": round(
-                            (cluster_index - 1) * 2.5 + 0.4 + point_index * 0.12,
-                            3,
-                        ),
-                        "score": 5 + cluster_index * 7 + point_index,
-                        "embedding_input": None,
-                        "aggregate_id": [],
-                        "aggregate_module_id": [],
-                        "context": f"dashboard_fixture:cluster_{cluster_index}:point_{point_index}",
-                    },
+            cluster.append(
+                ensure_ess(
+                    cluster_state(cluster_index, point_index, points_per_cluster),
+                    round((cluster_index - 1) * 2.5 + 0.4 + point_index * 0.12, 3),
+                    5 + cluster_index * 7 + point_index,
+                    f"dashboard_fixture:cluster_{cluster_index}:point_{point_index}",
                 )
-                ess_by_state[state_key] = ess
-            cluster.append(ess)
+            )
         ess_clusters.append(cluster)
+
+    sequence_cues: dict[str, list[dict]] = {
+        label: [
+            ensure_ess(
+                cue_state(label, point_index),
+                2.0,
+                30 + point_index,
+                f"dashboard_fixture:{label}_cue:point_{point_index}",
+            )
+            for point_index in range(CUE_POINTS)
+        ]
+        for label in SEQUENCE_CUE_CENTERS
+    }
 
     existing = api_request(
         api_url,
@@ -425,6 +464,10 @@ def seed_cortex_abstractions(
             ess_clusters[cluster][points_per_cluster // 2]["id"] for cluster in range(3)
         },
     }
+    binding_plan[sequence_abc["id"]].update(item["id"] for item in sequence_cues["sequence_abc"])
+    binding_plan[sequence_patterns["id"]].update(
+        item["id"] for item in sequence_cues["sequence_patterns"]
+    )
     # Definition ESS are live, provenance-linked cortex states. Keep their
     # direct bindings and retain the first anchor as a stable graph fixture.
     for abstraction in abstractions.values():
