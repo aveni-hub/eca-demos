@@ -97,11 +97,15 @@ def cue_state(label: str, point_index: int) -> list[float]:
 
 
 def abstraction_key(value: dict) -> tuple:
+    # The definition is left out on purpose: it is a provenance anchor picked from the
+    # newest window, which moves as the cortex runs, so a re-run would not recognise its
+    # own abstractions. Seeded abstractions are told apart by structure instead: an
+    # operator with no pattern or sequence, a pattern of operators, or a sequence.
+    # Abstractions the engine learns have both a pattern and a sequence, so never clash.
     return (
-        int(value["definition"]),
         int(value["operator"]),
-        tuple(int(item) for item in value.get("pattern_id", [])),
-        tuple(int(item) for item in value.get("sequence", [])),
+        tuple(int(item) for item in value.get("pattern_id") or []),
+        tuple(int(item) for item in value.get("sequence") or []),
     )
 
 
@@ -257,10 +261,13 @@ def seed_cortex_abstractions(
         f"/ess/{urllib.parse.quote(core_module_id)}",
         token=token,
     ) or []
-    ess_by_state = {
-        tuple(round(float(value), 4) for value in item.get("state", [])): item
-        for item in current_ess
-    }
+    # The cortex keeps making copies of attended states, so one fixture state can have
+    # many ESS. The oldest is the one an earlier run created and bound; reuse it.
+    ess_by_state: dict[tuple, dict] = {}
+    for item in sorted(current_ess, key=lambda value: int(value["id"])):
+        ess_by_state.setdefault(
+            tuple(round(float(value), 4) for value in item.get("state", [])), item
+        )
 
     def ensure_ess(state: list[float], valence: float, score: int, context: str) -> dict:
         state_key = tuple(state)
@@ -319,8 +326,11 @@ def seed_cortex_abstractions(
         f"/abstraction/{urllib.parse.quote(core_module_id)}",
         token=token,
     ) or []
-    abstraction_by_key = {abstraction_key(item): item for item in existing}
+    abstraction_by_key: dict[tuple, dict] = {}
+    for item in sorted(existing, key=lambda value: int(value["id"])):
+        abstraction_by_key.setdefault(abstraction_key(item), item)
     abstractions: dict[str, dict] = {}
+    created_abstractions: list[str] = []
 
     def create_or_reuse(
         label: str,
@@ -334,7 +344,7 @@ def seed_cortex_abstractions(
     ) -> dict:
         pattern_ids = pattern_ids or []
         sequence = sequence or []
-        key = (definition, operator, tuple(pattern_ids), tuple(sequence))
+        key = (operator, tuple(pattern_ids), tuple(sequence))
         abstraction = abstraction_by_key.get(key)
         if abstraction is None:
             abstraction = api_request(
@@ -355,6 +365,7 @@ def seed_cortex_abstractions(
                 },
             )
             abstraction_by_key[key] = abstraction
+            created_abstractions.append(label)
         abstractions[label] = abstraction
         return abstraction
 
@@ -422,6 +433,18 @@ def seed_cortex_abstractions(
         valence=6.8,
     )
 
+    state_space = api_request(
+        api_url,
+        "GET",
+        f"/state-space/{urllib.parse.quote(core_module_id)}?limit=500&include_related=true&provenance_depth=6",
+        token=token,
+    )
+    existing_bindings = {
+        (int(edge["source_id"]), int(edge["target_id"]))
+        for edge in state_space.get("edges", [])
+        if edge.get("relation") == "abstraction-ess"
+    }
+
     attention_sequences = api_request(
         api_url,
         "GET",
@@ -430,8 +453,16 @@ def seed_cortex_abstractions(
     ) or []
     if not attention_sequences:
         raise RuntimeError("no cortex attention sequence is available for reasoning")
+    # Trigger through an attention ESS that an earlier run already bound to
+    # sequence_abc. Binding the newest one on every run would tie more and more live
+    # states to sequence_abc and make them ambiguous for the scenario driver.
+    already_bound = [
+        item
+        for item in attention_sequences
+        if (sequence_abc["id"], int(item["instance_id"])) in existing_bindings
+    ]
     reasoning_sequence = max(
-        attention_sequences,
+        already_bound or attention_sequences,
         key=lambda item: int(item["id"]),
     )
     reasoning_attention_ess_id = int(reasoning_sequence["instance_id"])
@@ -468,29 +499,18 @@ def seed_cortex_abstractions(
     binding_plan[sequence_patterns["id"]].update(
         item["id"] for item in sequence_cues["sequence_patterns"]
     )
-    # Definition ESS are live, provenance-linked cortex states. Keep their
-    # direct bindings and retain the first anchor as a stable graph fixture.
+    # Definition ESS are live, provenance-linked cortex states. Bind each abstraction
+    # to its own stored definition (never to a freshly recomputed anchor, which moves
+    # between runs). sequence_abc's definition stays exclusive to sequence_abc.
+    sequence_abc_definition = int(sequence_abc["definition"])
     for abstraction in abstractions.values():
         definition = int(abstraction["definition"])
-        if definition != anchor(0):
+        if definition != sequence_abc_definition or abstraction is sequence_abc:
             binding_plan[abstraction["id"]].add(definition)
-    binding_plan[sequence_abc["id"]].add(anchor(0))
-    # The attention sequence can advance whenever another stream batch runs.
-    # Bind and trigger against the same concrete cortex ESS so reruns remain
-    # deterministic instead of relying on the oldest provenance anchor.
+    # Bind and trigger against the same concrete attention ESS so the trigger
+    # reliably selects sequence_abc.
     binding_plan[sequence_abc["id"]].add(reasoning_attention_ess_id)
 
-    state_space = api_request(
-        api_url,
-        "GET",
-        f"/state-space/{urllib.parse.quote(core_module_id)}?limit=500&include_related=true&provenance_depth=6",
-        token=token,
-    )
-    existing_bindings = {
-        (int(edge["source_id"]), int(edge["target_id"]))
-        for edge in state_space.get("edges", [])
-        if edge.get("relation") == "abstraction-ess"
-    }
     created_bindings = 0
     for abstraction_id, ess_ids in binding_plan.items():
         for ess_id in sorted(ess_ids):
@@ -530,6 +550,7 @@ def seed_cortex_abstractions(
         "ess_count": len(state_space.get("ess", [])),
         "abstraction_count": len(state_space.get("abstractions", [])),
         "binding_count": len(abstraction_edges),
+        "created_abstractions": created_abstractions,
         "created_bindings": created_bindings,
         "provenance_anchor_count": len(provenance_anchors),
         "source_input_count": len(state_space.get("source_inputs", [])),
@@ -542,7 +563,11 @@ def seed_cortex_abstractions(
     print(f"  module: {result['module_id']}")
     print(f"  cortex ESS: {result['ess_count']}")
     print(f"  abstractions: {result['abstraction_count']}")
-    print(f"  abstraction-to-ESS edges: {result['binding_count']}")
+    print(
+        "  abstractions created this run: "
+        + (", ".join(created_abstractions) or "none (all reused)")
+    )
+    print(f"  abstraction-to-ESS edges: {result['binding_count']} ({created_bindings} new)")
     print(f"  provenance-linked definitions: {result['provenance_anchor_count']}")
     print(f"  visible human source inputs: {result['source_input_count']}")
     print(

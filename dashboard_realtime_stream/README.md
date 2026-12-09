@@ -93,6 +93,8 @@ cd /Users/ogbanugot/Workspace/aveni/eca_demos/dashboard_realtime_stream
 python seed_cortex_abstractions.py
 ```
 
+It is safe to re-run at any time, including after reasoning has learned new abstractions. It reuses the fixture abstractions, ESS and bindings it created before, adds only what is missing, and prints what it created.
+
 To verify the websocket path independently, including live ESS events and runtime count pushes:
 
 ```bash
